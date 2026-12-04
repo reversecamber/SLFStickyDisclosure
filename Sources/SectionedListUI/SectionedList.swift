@@ -96,12 +96,15 @@ where SectionModel.ID: Sendable, Item.ID: Sendable {
     }
 
     public var body: some View {
+        // The caller's rows, read once per update: `items` may be costly, and every row needs them.
+        let rows = Dictionary(sections.map { ($0.id, items($0)) }, uniquingKeysWith: { first, _ in first })
+        let movable = movableRows(rows)
         LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
             ForEach(displaySections) { section in
-                let slots = rowSlots(of: section)
+                let slots = rowSlots(of: section, rows: rows)
                 Section {
                     ForEach(slots) { slot in
-                        rowSlotView(slot, isLast: slot.id == slots.last?.id)
+                        rowSlotView(slot, isLast: slot.id == slots.last?.id, movable: movable)
                     }
                     // Spacing, and the section's bottom edge for drop targeting.
                     Color.clear
@@ -139,7 +142,7 @@ where SectionModel.ID: Sendable, Item.ID: Sendable {
         .overlay(alignment: .topLeading) { floatingView }
         .sensoryFeedback(.impact(weight: .medium), trigger: liftCount)
         .sensoryFeedback(.selection, trigger: targetCount)
-        .onChange(of: dataSnapshot) { dataChanged() }
+        .onChange(of: dataSnapshot(rows)) { dataChanged() }
     }
 
     // MARK: Display
@@ -162,9 +165,9 @@ where SectionModel.ID: Sendable, Item.ID: Sendable {
         isExpanded(section) && drag?.item != .section(section.id)
     }
 
-    private func rowSlots(of section: SectionModel) -> [RowSlot] {
+    private func rowSlots(of section: SectionModel, rows allRows: [SectionID: [Item]]) -> [RowSlot] {
         guard showsRows(of: section) else { return [] }
-        let rows = displayedRows(of: section)
+        let rows = displayedRows(of: section, rows: allRows)
         guard let drag, case let .row(fromSection, rowID) = drag.item else {
             return rows.map { RowSlot.item(section.id, $0) }
         }
@@ -209,12 +212,12 @@ where SectionModel.ID: Sendable, Item.ID: Sendable {
     }
 
     @ViewBuilder
-    private func rowSlotView(_ slot: RowSlot, isLast: Bool) -> some View {
+    private func rowSlotView(_ slot: RowSlot, isLast: Bool, movable: [SectionID: [RowID]]) -> some View {
         switch slot {
         case let .item(sectionID, item):
             let key = SectionedListRowKey(sectionID: sectionID, rowID: item.id)
             rowChrome(item, isLast: isLast)
-                .accessibilityActions { rowMoveActions(for: item, in: sectionID) }
+                .accessibilityActions { rowMoveActions(for: item, in: sectionID, movable: movable[sectionID] ?? []) }
                 // Measured outside any swipe wrapper in `row`, which doesn't see the list's coordinate space.
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(SectionedListSpace.content)) } action: {
                     geometry.rows[key] = $0
@@ -301,28 +304,32 @@ where SectionModel.ID: Sendable, Item.ID: Sendable {
         }
     }
 
+    /// The IDs of the rows that can move in each section, for VoiceOver move actions. Empty when
+    /// rows can't move.
+    private func movableRows(_ rows: [SectionID: [Item]]) -> [SectionID: [RowID]] {
+        guard rowMoveRequested != nil else { return [:] }
+        return rows.mapValues { $0.filter(canMoveRow).map(\.id) }
+    }
+
+    /// - Parameter movable: The IDs of the rows that can move in the row's section, in order.
     @ViewBuilder
-    private func rowMoveActions(for item: Item, in sectionID: SectionID) -> some View {
-        if rowMoveRequested != nil, canMoveRow(item),
-           let section = sections.first(where: { $0.id == sectionID }) {
-            let movable = items(section).filter(canMoveRow)
-            if let index = movable.firstIndex(where: { $0.id == item.id }) {
-                if index > 0 {
-                    Button("Move up") {
-                        request(.row(.init(row: item.id, fromSection: sectionID, toSection: sectionID,
-                                           destination: .before(movable[index - 1].id))))
-                    }
-                    .disabled(drag != nil || pending != nil)
+    private func rowMoveActions(for item: Item, in sectionID: SectionID, movable: [RowID]) -> some View {
+        if rowMoveRequested != nil, let index = movable.firstIndex(of: item.id) {
+            if index > 0 {
+                Button("Move up") {
+                    request(.row(.init(row: item.id, fromSection: sectionID, toSection: sectionID,
+                                       destination: .before(movable[index - 1]))))
                 }
-                if index + 1 < movable.count {
-                    Button("Move down") {
-                        let destination: SectionedListRowMove<SectionID, RowID>.Destination =
-                            index + 2 < movable.count ? .before(movable[index + 2].id) : .end
-                        request(.row(.init(row: item.id, fromSection: sectionID, toSection: sectionID,
-                                           destination: destination)))
-                    }
-                    .disabled(drag != nil || pending != nil)
+                .disabled(drag != nil || pending != nil)
+            }
+            if index + 1 < movable.count {
+                Button("Move down") {
+                    let destination: SectionedListRowMove<SectionID, RowID>.Destination =
+                        index + 2 < movable.count ? .before(movable[index + 2]) : .end
+                    request(.row(.init(row: item.id, fromSection: sectionID, toSection: sectionID,
+                                       destination: destination)))
                 }
+                .disabled(drag != nil || pending != nil)
             }
         }
     }
@@ -449,14 +456,15 @@ where SectionModel.ID: Sendable, Item.ID: Sendable {
     }
 
     /// The caller's rows for a section, with a pending row move applied.
-    private func displayedRows(of section: SectionModel) -> [Item] {
-        let current = items(section)
+    /// - Parameter rows: The caller's rows of every section, by section ID.
+    private func displayedRows(of section: SectionModel, rows allRows: [SectionID: [Item]]) -> [Item] {
+        let current = allRows[section.id] ?? []
         guard case let .row(move)? = pending,
               section.id == move.fromSection || section.id == move.toSection else { return current }
         if section.id == move.fromSection, move.fromSection != move.toSection {
             return current.filter { $0.id != move.row }
         }
-        let source = sections.first(where: { $0.id == move.fromSection }).map(items) ?? []
+        let source = allRows[move.fromSection] ?? []
         guard let moved = (source + current).first(where: { $0.id == move.row }) else { return current }
         var rows = current.filter { $0.id != move.row }
         switch move.destination {
@@ -470,8 +478,9 @@ where SectionModel.ID: Sendable, Item.ID: Sendable {
     }
 
     /// The IDs in the caller's data, to notice when it changes.
-    private var dataSnapshot: SectionedListSnapshot<SectionID, RowID> {
-        SectionedListSnapshot(sectionIDs: sections.map(\.id), rowIDs: sections.map { items($0).map(\.id) })
+    /// - Parameter rows: The caller's rows of every section, by section ID.
+    private func dataSnapshot(_ rows: [SectionID: [Item]]) -> SectionedListSnapshot<SectionID, RowID> {
+        SectionedListSnapshot(sectionIDs: sections.map(\.id), rowIDs: sections.map { (rows[$0.id] ?? []).map(\.id) })
     }
 
     private func dataChanged() {
